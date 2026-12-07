@@ -1,0 +1,670 @@
+// Nearwave data model.
+// Geo search uses PostgreSQL's cube + earthdistance extensions (GiST-indexed radius search).
+// The GiST index, partial unique index and CHECK constraints that Prisma cannot express are
+// added by hand in the init migration.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+  runtime      = "nodejs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Users & identity ──────────────────────────────────────────────────────────
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  BANNED
+}
+
+enum AgeVerification {
+  NONE // no date of birth yet: cannot finish onboarding, never discoverable
+  SELF_DECLARED // date of birth given and checked to be 18+
+  DOCUMENT_VERIFIED // confirmed by an identity provider (future integration)
+}
+
+model User {
+  id              String          @id @default(uuid(7)) @db.Uuid
+  email           String          @unique // always stored lower-cased
+  passwordHash    String          @map("password_hash")
+  emailVerifiedAt DateTime?       @map("email_verified_at") @db.Timestamptz(3)
+  role            UserRole        @default(USER)
+  status          AccountStatus   @default(ACTIVE)
+  /// A temporary suspension ends at this time (the account is reactivated on its next request).
+  /// Null with status SUSPENDED: suspended until a moderator reinstates it.
+  suspendedUntil  DateTime?       @map("suspended_until") @db.Timestamptz(3)
+  dateOfBirth     DateTime?       @map("date_of_birth") @db.Date
+  ageVerification AgeVerification @default(NONE) @map("age_verification")
+  /// Profile verification badge (selfie / identity check). Null until verified.
+  verifiedAt      DateTime?       @map("verified_at") @db.Timestamptz(3)
+  termsAcceptedAt DateTime?       @map("terms_accepted_at") @db.Timestamptz(3)
+  termsVersion    String?         @map("terms_version")
+  onboardedAt     DateTime?       @map("onboarded_at") @db.Timestamptz(3)
+  lastActiveAt    DateTime        @default(now()) @map("last_active_at") @db.Timestamptz(3)
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  profile            UserProfile?
+  location           UserLocation?
+  privacy            UserPrivacySettings?
+  interests          UserInterest[]
+  verificationCodes  VerificationCode[]
+  sessions           UserSession[]
+  deviceTokens       DeviceToken[]
+  memberships        ConversationMember[]
+  messages           Message[]
+  notifications      Notification[]       @relation("NotificationOwner")
+  actedNotifications Notification[]       @relation("NotificationActor")
+  blocking           UserBlock[]          @relation("Blocker")
+  blockedBy          UserBlock[]          @relation("Blocked")
+  reportsMade        UserReport[]         @relation("Reporter")
+  reportsAgainst     UserReport[]         @relation("Reported")
+  reportsResolved    UserReport[]         @relation("Resolver")
+  wavesSent          Wave[]               @relation("WaveSender")
+  wavesReceived      Wave[]               @relation("WaveRecipient")
+  visitsMade         ProfileVisit[]       @relation("Visitor")
+  visitsReceived     ProfileVisit[]       @relation("Visited")
+  photos             UserPhoto[]
+  following          Follow[]             @relation("Follower")
+  followers          Follow[]             @relation("Followee")
+  moments            Moment[]
+  momentLikes        MomentLike[]
+  momentComments     MomentComment[]
+  privatePhotos      PrivatePhoto[]
+  albumViewers       PrivateAlbumAccess[] @relation("AlbumOwner")
+  albumsViewable     PrivateAlbumAccess[] @relation("AlbumViewer")
+
+  @@index([lastActiveAt])
+  @@map("users")
+}
+
+enum VerificationPurpose {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+}
+
+/// Short numeric codes sent by email. Only a hash is stored; attempts are capped.
+model VerificationCode {
+  id         String              @id @default(uuid(7)) @db.Uuid
+  userId     String              @map("user_id") @db.Uuid
+  purpose    VerificationPurpose
+  codeHash   String              @map("code_hash")
+  attempts   Int                 @default(0)
+  expiresAt  DateTime            @map("expires_at") @db.Timestamptz(3)
+  consumedAt DateTime?           @map("consumed_at") @db.Timestamptz(3)
+  createdAt  DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@map("verification_codes")
+}
+
+/// Refresh-token store for @nestjs/authentication (one row per issued refresh token).
+model UserSession {
+  id              String    @id // SHA-256 of the refresh token, never the token itself
+  familyId        String    @map("family_id")
+  userId          String    @map("user_id") @db.Uuid
+  claims          Json?
+  createdAt       DateTime  @map("created_at") @db.Timestamptz(3)
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz(3)
+  familyExpiresAt DateTime  @map("family_expires_at") @db.Timestamptz(3)
+  usedAt          DateTime? @map("used_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([familyId])
+  @@index([userId])
+  @@index([familyExpiresAt])
+  @@map("user_sessions")
+}
+
+/// Revoked refresh-token families. Kept apart so a revocation also covers tokens saved later.
+model RevokedSessionFamily {
+  familyId  String   @id @map("family_id")
+  userId    String?  @map("user_id") @db.Uuid
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+
+  @@index([expiresAt])
+  @@map("revoked_session_families")
+}
+
+// ─── Profile ───────────────────────────────────────────────────────────────────
+
+model UserProfile {
+  userId      String  @id @map("user_id") @db.Uuid
+  displayName String  @map("display_name") @db.VarChar(40)
+  bio         String  @default("") @db.VarChar(300)
+  /// Storage key of the processed (EXIF-stripped, re-encoded) profile photo.
+  photoKey    String? @map("photo_key")
+  /// Small blurhash-like placeholder colour for progressive image loading.
+  photoTint   String? @map("photo_tint") @db.VarChar(9)
+  pronouns    String? @db.VarChar(24)
+
+  // "About me" details. Every one is optional and only shown when filled in: members share as
+  // much or as little about their identity as they want.
+  genderIdentity     GenderIdentity?     @map("gender_identity")
+  orientation        Orientation?
+  position           Position?
+  bodyType           BodyType?           @map("body_type")
+  relationshipStatus RelationshipStatus? @map("relationship_status")
+  lookingFor         LookingFor[]        @default([]) @map("looking_for")
+  heightCm           Int?                @map("height_cm") @db.SmallInt
+  weightKg           Int?                @map("weight_kg") @db.SmallInt
+
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+enum GenderIdentity {
+  MAN
+  WOMAN
+  TRANS_MAN
+  TRANS_WOMAN
+  NON_BINARY
+  GENDERQUEER
+  GENDERFLUID
+  AGENDER
+  OTHER
+}
+
+enum Orientation {
+  GAY
+  LESBIAN
+  BISEXUAL
+  PANSEXUAL
+  QUEER
+  ASEXUAL
+  QUESTIONING
+  OTHER
+}
+
+enum Position {
+  TOP
+  VERS_TOP
+  VERSATILE
+  VERS_BOTTOM
+  BOTTOM
+  SIDE
+}
+
+enum BodyType {
+  SLIM
+  AVERAGE
+  ATHLETIC
+  MUSCULAR
+  STOCKY
+  LARGE
+}
+
+enum RelationshipStatus {
+  SINGLE
+  DATING
+  PARTNERED
+  MARRIED
+  OPEN
+  COMPLICATED
+}
+
+enum LookingFor {
+  CHAT
+  FRIENDS
+  DATES
+  RELATIONSHIP
+  NETWORKING
+  MEET_NOW
+}
+
+/// Extra profile photos (the main photo stays on user_profiles.photo_key). Up to 5 per member.
+model UserPhoto {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  storageKey String   @map("storage_key")
+  tint       String?  @db.VarChar(9)
+  width      Int
+  height     Int
+  position   Int      @db.SmallInt
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, position])
+  @@map("user_photos")
+}
+
+/// The private album: up to 12 photos. Other members only ever receive each photo's tiny blurred
+/// preview until the owner grants them access; the file itself is then reachable only through
+/// short-lived signed URLs, and only while the access lasts.
+model PrivatePhoto {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  storageKey String   @map("storage_key")
+  /// A few pixels wide, blurred, as a data URI: all that members without access receive.
+  preview    String   @db.VarChar(2048)
+  tint       String?  @db.VarChar(9)
+  width      Int
+  height     Int
+  position   Int      @db.SmallInt
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, position])
+  @@map("private_photos")
+}
+
+enum AlbumAccessStatus {
+  PENDING
+  GRANTED
+  /// Declined or revoked by the owner. The viewer may ask again after a cool-down.
+  DECLINED
+}
+
+/// One row per owner → viewer pair: a request to see the private album, and its answer.
+model PrivateAlbumAccess {
+  ownerId     String            @map("owner_id") @db.Uuid
+  viewerId    String            @map("viewer_id") @db.Uuid
+  status      AlbumAccessStatus @default(PENDING)
+  requestedAt DateTime          @default(now()) @map("requested_at") @db.Timestamptz(3)
+  respondedAt DateTime?         @map("responded_at") @db.Timestamptz(3)
+
+  owner  User @relation("AlbumOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  viewer User @relation("AlbumViewer", fields: [viewerId], references: [id], onDelete: Cascade)
+
+  @@id([ownerId, viewerId])
+  @@index([ownerId, status, requestedAt(sort: Desc)])
+  @@index([viewerId])
+  @@map("private_album_access")
+}
+
+/// "Follow" = favourite: a one-way bookmark. Following someone never lets you message them.
+model Follow {
+  followerId String   @map("follower_id") @db.Uuid
+  followeeId String   @map("followee_id") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  follower User @relation("Follower", fields: [followerId], references: [id], onDelete: Cascade)
+  followee User @relation("Followee", fields: [followeeId], references: [id], onDelete: Cascade)
+
+  @@id([followerId, followeeId])
+  @@index([followeeId, createdAt])
+  @@map("follows")
+}
+
+model Interest {
+  id    Int    @id @default(autoincrement())
+  slug  String @unique @db.VarChar(40)
+  label String @db.VarChar(40)
+  emoji String @db.VarChar(8)
+
+  users UserInterest[]
+
+  @@map("interests")
+}
+
+model UserInterest {
+  userId     String @map("user_id") @db.Uuid
+  interestId Int    @map("interest_id")
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  interest Interest @relation(fields: [interestId], references: [id], onDelete: Cascade)
+
+  @@id([userId, interestId])
+  @@index([interestId])
+  @@map("user_interests")
+}
+
+// ─── Location & privacy ────────────────────────────────────────────────────────
+
+/// The user's LATEST location only. No history is kept. Coordinates are snapped to a ~110 m grid
+/// before they are written, so even a database leak never reveals an exact position.
+/// They are never returned by the API: other users only ever see a rounded distance.
+model UserLocation {
+  userId    String   @id @map("user_id") @db.Uuid
+  latitude  Float
+  longitude Float
+  /// Reported GPS accuracy in metres, used to reject unusable fixes.
+  accuracyM Int?     @map("accuracy_m")
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([updatedAt])
+  @@map("user_locations")
+}
+
+/// Who may start a new conversation with a member. Existing conversations are never affected.
+enum MessagePolicy {
+  EVERYONE
+  VERIFIED_ONLY
+  NOBODY
+
+  @@map("MessageRequestPolicy")
+}
+
+model UserPrivacySettings {
+  userId           String               @id @map("user_id") @db.Uuid
+  /// Location sharing is opt-in: false until the user grants permission in the app.
+  locationSharing  Boolean              @default(false) @map("location_sharing")
+  /// Appear in other people's Nearby / Discover results.
+  discoverable     Boolean              @default(true)
+  showDistance     Boolean              @default(true) @map("show_distance")
+  showOnlineStatus Boolean              @default(true) @map("show_online_status")
+  showAge          Boolean              @default(true) @map("show_age")
+  showReadReceipts Boolean              @default(true) @map("show_read_receipts")
+  /// Reciprocal: when off, your visits are not recorded and you cannot see your visitors.
+  shareVisits      Boolean              @default(true) @map("share_visits")
+  whoCanMessage    MessagePolicy        @default(EVERYONE) @map("message_requests")
+  /// Discovery preferences for this user's own searches.
+  radiusKm         Int                  @default(10) @map("radius_km")
+  ageMin           Int                  @default(18) @map("age_min")
+  ageMax           Int                  @default(99) @map("age_max")
+  updatedAt        DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_privacy_settings")
+}
+
+// ─── Messaging ─────────────────────────────────────────────────────────────────
+
+model Conversation {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  /// "<smaller uuid>:<larger uuid>": guarantees one conversation per pair of users.
+  pairKey       String   @unique @map("pair_key")
+  /// Who opened it: counts against that member's daily limit of new conversations.
+  startedById   String?  @map("started_by_id") @db.Uuid
+  lastMessageAt DateTime @default(now()) @map("last_message_at") @db.Timestamptz(3)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  members  ConversationMember[]
+  messages Message[]
+
+  @@index([lastMessageAt(sort: Desc)])
+  @@index([startedById, createdAt])
+  @@map("conversations")
+}
+
+model ConversationMember {
+  conversationId String    @map("conversation_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  lastReadAt     DateTime? @map("last_read_at") @db.Timestamptz(3)
+  mutedAt        DateTime? @map("muted_at") @db.Timestamptz(3)
+  joinedAt       DateTime  @default(now()) @map("joined_at") @db.Timestamptz(3)
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([conversationId, userId])
+  @@index([userId])
+  @@map("conversation_members")
+}
+
+enum MessageKind {
+  TEXT
+  IMAGE
+}
+
+model Message {
+  id             String      @id @default(uuid(7)) @db.Uuid // time-ordered: doubles as a cursor
+  conversationId String      @map("conversation_id") @db.Uuid
+  senderId       String      @map("sender_id") @db.Uuid
+  kind           MessageKind @default(TEXT)
+  body           String?     @db.VarChar(2000)
+  /// Client-generated id so a retried send never creates a duplicate.
+  clientId       String?     @map("client_id") @db.VarChar(64)
+  /// "Flash" photo: the recipient can open it once, then the file is deleted for good.
+  viewOnce       Boolean     @default(false) @map("view_once")
+  openedAt       DateTime?   @map("opened_at") @db.Timestamptz(3)
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  conversation Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User                @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  attachments  MessageAttachment[]
+
+  @@unique([senderId, clientId])
+  @@index([conversationId, id(sort: Desc)])
+  @@map("messages")
+}
+
+model MessageAttachment {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  messageId  String   @map("message_id") @db.Uuid
+  storageKey String   @map("storage_key")
+  mimeType   String   @map("mime_type") @db.VarChar(40)
+  width      Int
+  height     Int
+  sizeBytes  Int      @map("size_bytes")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@map("message_attachments")
+}
+
+// ─── Social signals ────────────────────────────────────────────────────────────
+
+/// A one-tap "hello". One row per pair; waving again refreshes it (rate limited).
+model Wave {
+  senderId    String    @map("sender_id") @db.Uuid
+  recipientId String    @map("recipient_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  seenAt      DateTime? @map("seen_at") @db.Timestamptz(3)
+
+  sender    User @relation("WaveSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient User @relation("WaveRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@id([senderId, recipientId])
+  @@index([recipientId, createdAt(sort: Desc)])
+  @@map("waves")
+}
+
+/// Latest profile view per visitor → visited pair (no full history kept).
+model ProfileVisit {
+  visitorId String   @map("visitor_id") @db.Uuid
+  visitedId String   @map("visited_id") @db.Uuid
+  visitedAt DateTime @default(now()) @map("visited_at") @db.Timestamptz(3)
+
+  visitor User @relation("Visitor", fields: [visitorId], references: [id], onDelete: Cascade)
+  visited User @relation("Visited", fields: [visitedId], references: [id], onDelete: Cascade)
+
+  @@id([visitorId, visitedId])
+  @@index([visitedId, visitedAt(sort: Desc)])
+  @@map("profile_visits")
+}
+
+// ─── Notifications & devices ───────────────────────────────────────────────────
+
+enum NotificationType {
+  NEW_MESSAGE
+  WAVE
+  SYSTEM
+  NEW_FOLLOWER
+  MOMENT_LIKE
+  MOMENT_COMMENT
+  ALBUM_ACCESS_REQUEST
+  ALBUM_ACCESS_GRANTED
+}
+
+model Notification {
+  id        String           @id @default(uuid(7)) @db.Uuid
+  userId    String           @map("user_id") @db.Uuid
+  actorId   String?          @map("actor_id") @db.Uuid
+  type      NotificationType
+  /// Non-sensitive references only (ids), never message bodies.
+  data      Json             @default("{}")
+  readAt    DateTime?        @map("read_at") @db.Timestamptz(3)
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user  User  @relation("NotificationOwner", fields: [userId], references: [id], onDelete: Cascade)
+  actor User? @relation("NotificationActor", fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([userId, id(sort: Desc)])
+  @@map("notifications")
+}
+
+enum DevicePlatform {
+  IOS
+  ANDROID
+}
+
+model DeviceToken {
+  id         String         @id @default(uuid(7)) @db.Uuid
+  userId     String         @map("user_id") @db.Uuid
+  token      String         @unique
+  platform   DevicePlatform
+  createdAt  DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastSeenAt DateTime       @default(now()) @map("last_seen_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("device_tokens")
+}
+
+// ─── Safety ────────────────────────────────────────────────────────────────────
+
+model UserBlock {
+  blockerId String   @map("blocker_id") @db.Uuid
+  blockedId String   @map("blocked_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  blocker User @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("user_blocks")
+}
+
+enum ReportReason {
+  SPAM
+  HARASSMENT
+  INAPPROPRIATE_CONTENT
+  FAKE_PROFILE
+  UNDERAGE
+  SCAM
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  ACTIONED
+  DISMISSED
+}
+
+model UserReport {
+  id             String       @id @default(uuid(7)) @db.Uuid
+  reporterId     String       @map("reporter_id") @db.Uuid
+  reportedId     String       @map("reported_id") @db.Uuid
+  reason         ReportReason
+  details        String       @default("") @db.VarChar(1000)
+  messageId      String?      @map("message_id") @db.Uuid
+  momentId       String?      @map("moment_id") @db.Uuid
+  status         ReportStatus @default(OPEN)
+  resolvedById   String?      @map("resolved_by_id") @db.Uuid
+  resolutionNote String?      @map("resolution_note") @db.VarChar(1000)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  resolvedAt     DateTime?    @map("resolved_at") @db.Timestamptz(3)
+
+  reporter   User    @relation("Reporter", fields: [reporterId], references: [id], onDelete: Cascade)
+  reported   User    @relation("Reported", fields: [reportedId], references: [id], onDelete: Cascade)
+  resolvedBy User?   @relation("Resolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+  moment     Moment? @relation(fields: [momentId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([reportedId])
+  @@map("user_reports")
+}
+
+// ─── Moments (the community feed) ─────────────────────────────────────────────
+
+model Moment {
+  id        String   @id @default(uuid(7)) @db.Uuid // time-ordered: doubles as the feed cursor
+  authorId  String   @map("author_id") @db.Uuid
+  body      String   @default("") @db.VarChar(1000)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  author   User            @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  photos   MomentPhoto[]
+  likes    MomentLike[]
+  comments MomentComment[]
+  reports  UserReport[]
+
+  @@index([authorId, id(sort: Desc)])
+  @@map("moments")
+}
+
+model MomentPhoto {
+  id         String  @id @default(uuid(7)) @db.Uuid
+  momentId   String  @map("moment_id") @db.Uuid
+  storageKey String  @map("storage_key")
+  tint       String? @db.VarChar(9)
+  width      Int
+  height     Int
+  position   Int     @db.SmallInt
+
+  moment Moment @relation(fields: [momentId], references: [id], onDelete: Cascade)
+
+  @@index([momentId, position])
+  @@map("moment_photos")
+}
+
+model MomentLike {
+  momentId  String   @map("moment_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  moment Moment @relation(fields: [momentId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([momentId, userId])
+  @@index([userId])
+  @@map("moment_likes")
+}
+
+model MomentComment {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  momentId  String   @map("moment_id") @db.Uuid
+  authorId  String   @map("author_id") @db.Uuid
+  body      String   @db.VarChar(500)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  moment Moment @relation(fields: [momentId], references: [id], onDelete: Cascade)
+  author User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([momentId, id])
+  @@index([authorId])
+  @@map("moment_comments")
+}
+
+// ─── Administration ───────────────────────────────────────────────────────────
+
+/// Every administrator action and every look at a member's private data (profile details,
+/// private photos, conversations). No foreign keys: the trail outlives deleted accounts.
+model AdminAuditLog {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  adminId      String   @map("admin_id") @db.Uuid
+  action       String   @db.VarChar(40)
+  targetUserId String?  @map("target_user_id") @db.Uuid
+  details      Json     @default("{}")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([targetUserId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@map("admin_audit_log")
+}

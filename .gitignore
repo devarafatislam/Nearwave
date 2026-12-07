@@ -1,0 +1,22 @@
+# Each app has its own .gitignore too; these apply to the whole repository.
+
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Secrets: only the *.example files belong in git
+.env
+.env.*
+!.env.example
+
+# Local media and logs
+storage/
+storage-test/
+*.log
+
+# Tooling
+.expo/
+.DS_Store
+Thumbs.db

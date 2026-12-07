@@ -1,0 +1,40 @@
+# Optional: run the whole backend in containers (e.g. on a server).
+# Local development does NOT need Docker: see README.md ("Run locally").
+# Stock PostgreSQL ships the cube + earthdistance extensions Nearwave uses for radius search.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: nearwave
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: nearwave
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nearwave -d nearwave"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build: ./apps/api
+    env_file: ./apps/api/.env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://nearwave:${POSTGRES_PASSWORD}@db:5432/nearwave
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "3000:3000"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+volumes:
+  db-data:
